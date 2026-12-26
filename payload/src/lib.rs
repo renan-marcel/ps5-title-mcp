@@ -55,9 +55,21 @@ struct Ps5TitlePageMeta {
 #[derive(Default)]
 struct Ps5UsbInfo {
     mounted: i32,
+    state: i32,
+    error_errno: i32,
+    dev_id: u64,
     total_bytes: u64,
     free_bytes: u64,
     top_entries: u32,
+}
+
+fn mount_state_str(code: i32) -> &'static str {
+    match code {
+        0 => "unmounted",
+        1 => "mounted",
+        2 => "capacity_error",
+        _ => "stat_error",
+    }
 }
 
 extern "C" {
@@ -361,9 +373,11 @@ impl McpToolHandler for TitleApp {
                         let u = &stats[i];
                         write!(
                             out,
-                            "{{\"path\":\"{}\",\"mounted\":{},\"total_bytes\":{},\"free_bytes\":{},\"top_entries\":{}}}",
+                            "{{\"path\":\"{}\",\"mounted\":{},\"status\":\"{}\",\"error_errno\":{},\"total_bytes\":{},\"free_bytes\":{},\"top_entries\":{}}}",
                             label,
                             u.mounted != 0,
+                            mount_state_str(u.state),
+                            u.error_errno,
                             u.total_bytes,
                             u.free_bytes,
                             u.top_entries
@@ -402,7 +416,12 @@ impl McpToolHandler for TitleApp {
                     )
                 };
                 if count < 0 {
-                    send_tool_text(writer, id_raw, "Failed to stage title files from USB", true);
+                    send_tool_text(
+                        writer,
+                        id_raw,
+                        "Failed to stage title files from USB (volume unmounted, stat error, disconnected/swapped during copy, or missing core files)",
+                        true,
+                    );
                     return;
                 }
                 send_streaming_tool_text_fn(writer, id_raw, false, |out| {

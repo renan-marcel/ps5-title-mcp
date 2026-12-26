@@ -196,9 +196,85 @@ static void test_multi_root_utf8_special_and_truncation(void) {
     rm_rf(root_t);
 }
 
+#define PS5_MOUNT_UNMOUNTED      0
+#define PS5_MOUNT_MOUNTED        1
+#define PS5_MOUNT_CAPACITY_ERROR 2
+#define PS5_MOUNT_STAT_ERROR     3
+
+typedef struct {
+    int32_t mounted;
+    int32_t state;
+    int32_t error_errno;
+    uint64_t dev_id;
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    uint32_t top_entries;
+} Ps5UsbInfo;
+
+void ps5_title_usb_stat_with_parent(
+    const char *parent_dir,
+    const char *mount_path,
+    Ps5UsbInfo *out
+);
+
+int32_t ps5_title_copy_core_files_checked(
+    const char *parent_dir,
+    const char *usb_root,
+    const char *src_dir,
+    const char *dst_dir,
+    int32_t dry_run,
+    int32_t *out_errno
+);
+
+static void test_usb_mount_detection_and_staging_guard(void) {
+    char mnt_parent[] = "/tmp/ps5_mnt_XXXXXX";
+    assert(mkdtemp(mnt_parent) != NULL);
+
+    /* 1. Empty usb0 directory on the SAME filesystem as parent -> UNMOUNTED (not ghost 2 MiB!) */
+    char usb0[256];
+    snprintf(usb0, sizeof(usb0), "%s/usb0", mnt_parent);
+    assert(mkdir(usb0, 0755) == 0);
+
+    Ps5UsbInfo info;
+    ps5_title_usb_stat_with_parent(mnt_parent, usb0, &info);
+    assert(info.mounted == 0);
+    assert(info.state == PS5_MOUNT_UNMOUNTED);
+    assert(info.error_errno == 0);
+    assert(info.total_bytes == 0);
+
+    /* Staging from unmounted directory MUST fail with ENODEV */
+    char fake_title[300];
+    snprintf(fake_title, sizeof(fake_title), "%s/PPSA99516", usb0);
+    create_title(usb0, "PPSA99516", 1);
+    int32_t err = 0;
+    assert(ps5_title_copy_core_files_checked(mnt_parent, usb0, fake_title, "/tmp/ps5_stage_out", 1, &err) == -1);
+    assert(err == ENODEV);
+
+    /* 2. Missing path -> STAT_ERROR with errno != 0 */
+    char missing[256];
+    snprintf(missing, sizeof(missing), "%s/usb_missing", mnt_parent);
+    ps5_title_usb_stat_with_parent(mnt_parent, missing, &info);
+    assert(info.mounted == 0);
+    assert(info.state == PS5_MOUNT_STAT_ERROR);
+    assert(info.error_errno == ENOENT);
+
+    /* 3. Distinct filesystem device (e.g. /proc vs /tmp in Linux container) -> MOUNTED */
+    struct stat st_parent, st_proc;
+    if (stat(mnt_parent, &st_parent) == 0 && stat("/proc", &st_proc) == 0 &&
+        st_parent.st_dev != st_proc.st_dev) {
+        ps5_title_usb_stat_with_parent(mnt_parent, "/proc", &info);
+        assert(info.mounted == 1);
+        assert(info.state == PS5_MOUNT_MOUNTED || info.state == PS5_MOUNT_CAPACITY_ERROR);
+        assert(info.dev_id == (uint64_t)st_proc.st_dev);
+    }
+
+    rm_rf(mnt_parent);
+}
+
 int main(void) {
     test_single_root_counts();
     test_multi_root_utf8_special_and_truncation();
-    printf("test_title_scanner: ALL PASSED (0,1,12,13,16,24,25,40 single+multi-root, UTF-8, quotes, backslashes, truncation)\n");
+    test_usb_mount_detection_and_staging_guard();
+    printf("test_title_scanner: ALL PASSED (pagination + UTF-8 + truncation + 5A USB st_dev mount/staging guards)\n");
     return 0;
 }
