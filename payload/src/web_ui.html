@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ps5-titled · PS5 Native Title &amp; USB Manager</title>
+  <style>
+    body{font-family:system-ui,sans-serif;background:#070b14;color:#f1f5f9;margin:0;padding:2rem}
+    .wrap{max-width:780px;margin:0 auto}
+    h1{color:#38bdf8;margin:0 0 .4rem}
+    .card{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:1.1rem;margin-top:1rem}
+    code{color:#7dd3fc}
+    pre{background:#020617;padding:.9rem;border-radius:8px;overflow:auto;color:#86efac}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>ps5-titled</h1>
+    <p>Native <code>#![no_std]</code> Rust PS5 Title (<code>PPSAxxxxx</code>) &amp; USB Manager MCP Server on <code>/mcp</code> (FW 1.00–14.42).</p>
+    <div class="card">
+      <h3>Live Status</h3>
+      <pre id="st">Loading...</pre>
+    </div>
+    <div class="card">
+      <h3>Tools (5)</h3>
+      <p><code>ps5_title_list_installed</code> · <code>ps5_title_inspect</code> · <code>ps5_title_verify_checksums</code> · <code>ps5_title_usb_list</code> · <code>ps5_title_stage_from_usb</code></p>
+    </div>
+  </div>
+  <script>fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('st').textContent=JSON.stringify(d,null,2)});</script>
+</body>
+</html>

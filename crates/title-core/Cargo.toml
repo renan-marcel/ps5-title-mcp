@@ -1,0 +1,14 @@
+[package]
+name = "ps5-title-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-allocation no_std PS5 native title path guardrails, pure-Rust SHA-256, and MCP tool catalog."
+publish = false
+
+[features]
+default = ["std"]
+std = ["ps5-mcp-core/std"]
+
+[dependencies]
+ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", tag = "v0.1.0", default-features = false }
