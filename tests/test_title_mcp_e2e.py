@@ -1,4 +1,6 @@
-"""E2E test validating ps5-title-mcp against the official MCP Python SDK."""
+"""E2E test validating ps5-title-mcp against the official MCP Python SDK,
+including 40-title pagination (12+12+12+4), UTF-8/quotes/backslashes,
+invalid parameter rejection, and exact Content-Length framing."""
 
 from __future__ import annotations
 
@@ -52,8 +54,52 @@ async def test_ps5_title_mcp_e2e() -> None:
                     tools = await s.list_tools()
                     assert len(tools.tools) == 5
 
-                    lst = json.loads((await s.call_tool("ps5_title_list_installed", {})).content[0].text)
-                    assert lst["titles"][0]["name"] == "PPSA99516"
+                    # Stitch all 40 titles with default limit=12 -> expect 12 + 12 + 12 + 4
+                    stitched_paths: list[str] = []
+                    page_counts: list[int] = []
+                    offset: int | None = 0
+                    while offset is not None:
+                        res = await s.call_tool("ps5_title_list_installed", {"offset": offset, "limit": 12})
+                        assert not res.is_error
+                        page = json.loads(res.content[0].text)
+                        assert page["ok"] is True
+                        assert page["count"] == len(page["titles"])
+                        page_counts.append(page["count"])
+                        for item in page["titles"]:
+                            stitched_paths.append(item["path"])
+                        if page["has_more"]:
+                            assert isinstance(page["next_offset"], int)
+                            offset = page["next_offset"]
+                        else:
+                            assert page["next_offset"] is None
+                            offset = None
+
+                    assert page_counts == [12, 12, 12, 4]
+                    assert len(stitched_paths) == 40
+                    assert len(set(stitched_paths)) == 40
+                    assert "/data/homebrew/PPSA00001_Ação 🎮" in stitched_paths
+                    assert '/data/homebrew/PPSA00002_"quoted"_title' in stitched_paths
+                    assert r"/data/homebrew/PPSA00003_back\slash_title" in stitched_paths
+
+                    # Offset past end -> empty page with has_more=False, next_offset=None
+                    past = json.loads(
+                        (await s.call_tool("ps5_title_list_installed", {"offset": 99})).content[0].text
+                    )
+                    assert past == {
+                        "ok": True,
+                        "titles": [],
+                        "count": 0,
+                        "has_more": False,
+                        "next_offset": None,
+                    }
+
+                    # Invalid pagination params -> isError=True
+                    bad_off = await s.call_tool("ps5_title_list_installed", {"offset": -1})
+                    assert bad_off.is_error
+                    bad_lim = await s.call_tool("ps5_title_list_installed", {"limit": 0})
+                    assert bad_lim.is_error
+                    bad_max = await s.call_tool("ps5_title_list_installed", {"limit": 33})
+                    assert bad_max.is_error
 
                     insp = json.loads(
                         (

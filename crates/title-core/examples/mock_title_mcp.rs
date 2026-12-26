@@ -1,4 +1,6 @@
-//! Host mock MCP server for E2E validation of `ps5-title-mcp`.
+//! Host mock MCP server for E2E validation of `ps5-title-mcp`,
+//! exercising the production `parse_title_list_args` and `send_title_list_page_mcp`
+//! streaming serializer over a 40-title multi-root fixture.
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -11,11 +13,58 @@ use ps5_mcp_core::http::{
 };
 use ps5_mcp_core::mcp::{handle_mcp_http, send_tool_text, McpServerInfo, McpToolHandler};
 use ps5_title_core::{
-    is_safe_dst_name, is_safe_title_path, is_safe_usb_src, MCP_INSTRUCTIONS, MCP_TOOLS_JSON,
+    is_safe_dst_name, is_safe_title_path, is_safe_usb_src, parse_title_list_args,
+    send_title_list_page_mcp, TitleEntryRef, TitleRootFilter, MCP_INSTRUCTIONS, MCP_TOOLS_JSON,
     VERSION,
 };
 
-struct MockTitle;
+struct OwnedTitle {
+    root: TitleRootFilter,
+    path: String,
+    name: String,
+}
+
+struct MockTitle {
+    fixture: Vec<OwnedTitle>,
+}
+
+impl MockTitle {
+    fn new() -> Self {
+        let mut fixture = Vec::new();
+        // 20 titles in homebrew including UTF-8, quotes, backslashes, and a long 63+ byte name
+        let specials = [
+            "PPSA00001_Ação 🎮".to_string(),
+            "PPSA00002_\"quoted\"_title".to_string(),
+            "PPSA00003_back\\slash_title".to_string(),
+            format!("PPSA00004_{}", "longname_".repeat(7)),
+        ];
+        for name in specials {
+            fixture.push(OwnedTitle {
+                root: TitleRootFilter::Homebrew,
+                path: format!("/data/homebrew/{name}"),
+                name,
+            });
+        }
+        for i in 5..=20 {
+            let name = format!("PPSA{i:05}");
+            fixture.push(OwnedTitle {
+                root: TitleRootFilter::Homebrew,
+                path: format!("/data/homebrew/{name}"),
+                name,
+            });
+        }
+        // 20 titles in user_app (total 40 across roots)
+        for i in 21..=40 {
+            let name = format!("PPSA{i:05}");
+            fixture.push(OwnedTitle {
+                root: TitleRootFilter::UserApp,
+                path: format!("/user/app/{name}"),
+                name,
+            });
+        }
+        Self { fixture }
+    }
+}
 
 impl McpToolHandler for MockTitle {
     fn server_info(&self) -> McpServerInfo {
@@ -34,14 +83,42 @@ impl McpToolHandler for MockTitle {
         id_raw: &str,
         writer: &mut W,
     ) {
-        let _ = arguments_json;
         match name {
-            "ps5_title_list_installed" => send_tool_text(
-                writer,
-                id_raw,
-                r#"{"ok":true,"titles":[{"path":"/data/homebrew/PPSA99516","name":"PPSA99516","has_eboot":true,"has_param":true}]}"#,
-                false,
-            ),
+            "ps5_title_list_installed" => {
+                let args = match parse_title_list_args(arguments_json) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        send_tool_text(writer, id_raw, e.message(), true);
+                        return;
+                    }
+                };
+                let filtered: Vec<TitleEntryRef<'_>> = self
+                    .fixture
+                    .iter()
+                    .filter(|t| args.root == TitleRootFilter::All || t.root == args.root)
+                    .map(|t| TitleEntryRef {
+                        path: t.path.as_str(),
+                        name: t.name.as_str(),
+                        has_eboot: true,
+                        has_param: true,
+                        truncated: false,
+                    })
+                    .collect();
+                let off = args.offset as usize;
+                let lim = args.limit as usize;
+                let slice = if off < filtered.len() {
+                    &filtered[off..filtered.len().min(off + lim)]
+                } else {
+                    &[]
+                };
+                let has_more = off.saturating_add(lim) < filtered.len();
+                let next_offset = if has_more {
+                    Some(args.offset + slice.len() as u32)
+                } else {
+                    None
+                };
+                let _ = send_title_list_page_mcp(writer, id_raw, slice, has_more, next_offset);
+            }
             "ps5_title_inspect" => {
                 if !is_safe_title_path("/data/homebrew/PPSA99516") {
                     return send_tool_text(writer, id_raw, "Invalid path", true);
@@ -93,7 +170,7 @@ fn main() {
     println!("READY {port}");
     let _ = std::io::stdout().flush();
     let start = Instant::now();
-    let mut handler = MockTitle;
+    let mut handler = MockTitle::new();
 
     for stream in listener.incoming().flatten() {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));

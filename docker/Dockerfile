@@ -23,7 +23,8 @@ RUN set -eu; \
     bash /tree/platform/tools/setup-sdk.sh /opt/sdk "$SDK_REF" /tmp/sdk-cache; \
     rm -rf /tmp/sdk.tar /tmp/sdk-cache
 
-RUN git clone --depth 1 --branch v0.1.0 https://github.com/renan-marcel/ps5-mcp-core.git /tmp/ps5-mcp-core
+RUN git clone https://github.com/renan-marcel/ps5-mcp-core.git /tmp/ps5-mcp-core && \
+    git -C /tmp/ps5-mcp-core checkout f32d72c6ebf0404e5d3d7cbcafe24a5297d14ea1
 
 COPY Cargo.toml ./
 COPY crates/ ./crates/
@@ -35,9 +36,13 @@ RUN mkdir -p /src/payload/core && \
     mkdir -p /src/payload/core/sdk && \
     cp -R /tree/rust/ps5-platform /tree/rust/ps5-sys /src/payload/core/sdk/
 
-# 1. Host unit tests and clippy
+# 1. Host unit tests, production C scanner test, and clippy
 RUN cargo test --workspace && \
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings && \
+    clang-19 -std=gnu11 -Wall -Wextra -Werror -O2 \
+        /src/payload/c_shim/title_shim.c /src/tests/test_title_scanner.c \
+        -o /tmp/test_title_scanner && \
+    /tmp/test_title_scanner
 
 # 2. Cross-compile no_std Rust PS5 payload ps5-titled.elf
 RUN set -eu; \

@@ -11,4 +11,4 @@ default = ["std"]
 std = ["ps5-mcp-core/std"]
 
 [dependencies]
-ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", tag = "v0.1.0", default-features = false }
+ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", rev = "f32d72c6ebf0404e5d3d7cbcafe24a5297d14ea1", default-features = false }

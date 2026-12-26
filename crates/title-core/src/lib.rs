@@ -1,21 +1,165 @@
 //! `ps5-title-core` — Zero-allocation `#![no_std]` PS5 native title path guardrails,
-//! streaming SHA-256 hasher, and MCP tool catalog.
+//! streaming SHA-256 hasher, paginated title list serializer, and MCP tool catalog.
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 #![cfg_attr(not(feature = "std"), no_std)]
 
+use ps5_mcp_core::buf::write_json_escaped;
+use ps5_mcp_core::http::HttpWriter;
+use ps5_mcp_core::json::{json_get_raw, json_unquote};
+use ps5_mcp_core::mcp::send_streaming_tool_text_fn;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PORT: u16 = 9102;
 
-pub const MCP_INSTRUCTIONS: &str = "Native no_std Rust PS5 on-console native title (PPSAxxxxx) & USB manager. Use ps5_title_list_installed to scan /data/homebrew, /mnt/usb0, and /user/app for titles, ps5_title_inspect to parse param.json and verify eboot.bin/libc.prx/icon0.png, ps5_title_verify_checksums to compute pure-Rust SHA-256 digests on-console, ps5_title_usb_list to inspect /mnt/usb0..3 drives, and ps5_title_stage_from_usb to copy a validated USB title into /data/homebrew ready for ShadowMountPlus.";
+/// Default number of title entries returned per `ps5_title_list_installed` page.
+pub const TITLE_LIST_DEFAULT_LIMIT: u32 = 12;
+/// Maximum number of title entries per page, bounded by fixed on-console stack budget
+/// (`(32 + 1) * sizeof(Ps5TitleEntry)` ≈ 13 KiB, zero heap).
+pub const TITLE_LIST_MAX_LIMIT: u32 = 32;
+
+pub const MCP_INSTRUCTIONS: &str = "Native no_std Rust PS5 on-console native title (PPSAxxxxx) & USB manager. Use ps5_title_list_installed (with optional root, offset >= 0, and limit 1..32, default 12; deterministic order by root then UTF-8 name) to scan /data/homebrew, /mnt/usb0, /mnt/usb0/homebrew, and /user/app for titles; ps5_title_inspect to parse param.json and verify eboot.bin/libc.prx/icon0.png; ps5_title_verify_checksums to compute pure-Rust SHA-256 digests on-console; ps5_title_usb_list to inspect /mnt/usb0..3 drives; and ps5_title_stage_from_usb to copy a validated USB title into /data/homebrew ready for ShadowMountPlus.";
 
 pub const MCP_TOOLS_JSON: &str = r#"[
-{"name":"ps5_title_list_installed","description":"Scans /data/homebrew, /mnt/usb0, /mnt/usb0/homebrew, and /user/app for PS5 titles (directories containing sce_sys/param.json or PPSAxxxxx).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"root":{"type":"string","enum":["all","homebrew","usb0","user_app"],"default":"all"}}}},
+{"name":"ps5_title_list_installed","description":"Scans /data/homebrew, /mnt/usb0, /mnt/usb0/homebrew, and /user/app for PS5 titles in deterministic order (root order, then UTF-8 name ascending) with offset/limit pagination (default limit=12, max=32). Returns ok, titles, count, has_more, and next_offset (null on the last page).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"root":{"type":"string","enum":["all","homebrew","usb0","user_app"],"default":"all"},"offset":{"type":"integer","minimum":0,"default":0,"description":"Zero-based number of matching titles to skip across the filtered roots."},"limit":{"type":"integer","minimum":1,"maximum":32,"default":12,"description":"Maximum number of titles to return in this page (1..32, bounded by no_std stack budget)."}}}},
 {"name":"ps5_title_inspect","description":"Inspects a PS5 title directory inside allowed roots (/data, /mnt/usb0, /mnt/usb1, /user/app): reads param.json metadata and checks eboot.bin (ELF/SELF magic), libc.prx, and icon0.png sizes.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"Absolute title directory path (e.g. /data/homebrew/PPSA99516)."}}}},
 {"name":"ps5_title_verify_checksums","description":"Computes pure-Rust no_std SHA-256 digests on-console for eboot.bin, sce_module/libc.prx, sce_sys/param.json, and sce_sys/icon0.png.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},
 {"name":"ps5_title_usb_list","description":"Lists mounted USB drives (/mnt/usb0 through /mnt/usb3) with total/free capacity and top-level entries.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{}}},
 {"name":"ps5_title_stage_from_usb","description":"Copies a validated title directory from /mnt/usb0..3 into /data/homebrew/<dst_name> (supports dry_run=true to preview files first).","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["src_path","dst_name"],"properties":{"src_path":{"type":"string","description":"Source title path under /mnt/usb0..3."},"dst_name":{"type":"string","description":"Destination folder name under /data/homebrew (e.g. PPSA99516)."},"dry_run":{"type":"boolean","default":true}}}}
 ]"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleRootFilter {
+    All,
+    Homebrew,
+    Usb0,
+    UserApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitleListArgs {
+    pub root: TitleRootFilter,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleListArgError {
+    InvalidRoot,
+    InvalidOffset,
+    InvalidLimit,
+}
+
+impl TitleListArgError {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::InvalidRoot => "Invalid 'root': expected one of \"all\", \"homebrew\", \"usb0\", \"user_app\"",
+            Self::InvalidOffset => "Invalid 'offset': expected non-negative integer >= 0",
+            Self::InvalidLimit => "Invalid 'limit': expected integer between 1 and 32",
+        }
+    }
+}
+
+fn parse_strict_u32(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<u32>().ok()
+}
+
+/// Strictly validates `root`, `offset`, and `limit` arguments for `ps5_title_list_installed`.
+pub fn parse_title_list_args(arguments_json: &str) -> Result<TitleListArgs, TitleListArgError> {
+    let root = match json_get_raw(arguments_json, "root") {
+        None | Some("null") => TitleRootFilter::All,
+        Some(raw) => match json_unquote(raw) {
+            Some("all") => TitleRootFilter::All,
+            Some("homebrew") => TitleRootFilter::Homebrew,
+            Some("usb0") => TitleRootFilter::Usb0,
+            Some("user_app") => TitleRootFilter::UserApp,
+            _ => return Err(TitleListArgError::InvalidRoot),
+        },
+    };
+
+    let offset = match json_get_raw(arguments_json, "offset") {
+        None | Some("null") => 0,
+        Some(raw) => parse_strict_u32(raw).ok_or(TitleListArgError::InvalidOffset)?,
+    };
+
+    let limit = match json_get_raw(arguments_json, "limit") {
+        None | Some("null") => TITLE_LIST_DEFAULT_LIMIT,
+        Some(raw) => {
+            let v = parse_strict_u32(raw).ok_or(TitleListArgError::InvalidLimit)?;
+            if v == 0 || v > TITLE_LIST_MAX_LIMIT {
+                return Err(TitleListArgError::InvalidLimit);
+            }
+            v
+        }
+    };
+
+    Ok(TitleListArgs {
+        root,
+        offset,
+        limit,
+    })
+}
+
+/// Borrowed immutable view of one title entry for two-pass streaming serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitleEntryRef<'a> {
+    pub path: &'a str,
+    pub name: &'a str,
+    pub has_eboot: bool,
+    pub has_param: bool,
+    pub truncated: bool,
+}
+
+/// Streams a paginated `ps5_title_list_installed` MCP response in two passes over an
+/// immutable slice of title entries (zero heap, no intermediate JSON buffer cap).
+pub fn send_title_list_page_mcp<W: HttpWriter>(
+    writer: &mut W,
+    id_raw: &str,
+    entries: &[TitleEntryRef<'_>],
+    has_more: bool,
+    next_offset: Option<u32>,
+) -> bool {
+    let truncated_count = entries.iter().filter(|e| e.truncated).count();
+    send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+        out.write_str("{\"ok\":true,\"titles\":[")?;
+        for (i, ent) in entries.iter().enumerate() {
+            if i > 0 {
+                out.write_str(",")?;
+            }
+            out.write_str("{\"path\":\"")?;
+            write_json_escaped(out, ent.path)?;
+            out.write_str("\",\"name\":\"")?;
+            write_json_escaped(out, ent.name)?;
+            write!(
+                out,
+                "\",\"has_eboot\":{},\"has_param\":{}",
+                ent.has_eboot, ent.has_param
+            )?;
+            if ent.truncated {
+                out.write_str(",\"truncated\":true")?;
+            }
+            out.write_str("}")?;
+        }
+        write!(
+            out,
+            "],\"count\":{},\"has_more\":{},\"next_offset\":",
+            entries.len(),
+            has_more
+        )?;
+        match next_offset {
+            Some(next) if has_more => write!(out, "{}", next)?,
+            _ => out.write_str("null")?,
+        }
+        if truncated_count > 0 {
+            write!(out, ",\"truncated_entries\":{}", truncated_count)?;
+        }
+        out.write_str("}")
+    })
+}
 
 /// Validates that an absolute title path sits strictly under an allowed prefix,
 /// contains no `..`, NUL, or `pin.txt` segments.
@@ -196,6 +340,7 @@ impl Sha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ps5_mcp_core::http::parse_content_length_header;
 
     #[test]
     fn guardrails_block_traversal_and_pin() {
@@ -216,5 +361,95 @@ mod tests {
             core::str::from_utf8(&hex).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn validates_pagination_args_strictly() {
+        assert_eq!(
+            parse_title_list_args("{}"),
+            Ok(TitleListArgs {
+                root: TitleRootFilter::All,
+                offset: 0,
+                limit: 12,
+            })
+        );
+        assert_eq!(
+            parse_title_list_args(r#"{"root":"homebrew","offset":24,"limit":32}"#),
+            Ok(TitleListArgs {
+                root: TitleRootFilter::Homebrew,
+                offset: 24,
+                limit: 32,
+            })
+        );
+        assert_eq!(
+            parse_title_list_args(r#"{"root":"bogus"}"#),
+            Err(TitleListArgError::InvalidRoot)
+        );
+        assert_eq!(
+            parse_title_list_args(r#"{"offset":-1}"#),
+            Err(TitleListArgError::InvalidOffset)
+        );
+        assert_eq!(
+            parse_title_list_args(r#"{"offset":1.5}"#),
+            Err(TitleListArgError::InvalidOffset)
+        );
+        assert_eq!(
+            parse_title_list_args(r#"{"limit":0}"#),
+            Err(TitleListArgError::InvalidLimit)
+        );
+        assert_eq!(
+            parse_title_list_args(r#"{"limit":33}"#),
+            Err(TitleListArgError::InvalidLimit)
+        );
+        assert_eq!(
+            parse_title_list_args(r#"{"limit":"12"}"#),
+            Err(TitleListArgError::InvalidLimit)
+        );
+    }
+
+    #[test]
+    fn streams_large_paginated_utf8_titles_with_exact_content_length() {
+        let owned: std::vec::Vec<(std::string::String, std::string::String)> = (0..32)
+            .map(|i| {
+                let name = std::format!(
+                    "PPSA{:05}_Ação 🎮_\"quoted\"_\\dir\\_{}",
+                    i,
+                    "x".repeat(30)
+                );
+                let path = std::format!("/data/homebrew/{}", name);
+                (path, name)
+            })
+            .collect();
+        let refs: std::vec::Vec<TitleEntryRef<'_>> = owned
+            .iter()
+            .map(|(p, n)| TitleEntryRef {
+                path: p.as_str(),
+                name: n.as_str(),
+                has_eboot: true,
+                has_param: true,
+                truncated: false,
+            })
+            .collect();
+
+        let mut raw = std::vec::Vec::new();
+        assert!(send_title_list_page_mcp(&mut raw, "11", &refs, true, Some(32)));
+        let text = core::str::from_utf8(&raw).unwrap();
+        let (hdrs, body) = text.split_once("\r\n\r\n").unwrap();
+        let cl = hdrs.lines().find_map(parse_content_length_header).unwrap();
+        assert_eq!(cl, body.len());
+        assert!(body.len() > 4096);
+        assert!(body.contains("Ação 🎮"));
+        assert!(body.contains(r#"\"count\":32,\"has_more\":true,\"next_offset\":32"#));
+    }
+
+    #[test]
+    fn final_page_emits_false_and_null_next_offset() {
+        let mut raw = std::vec::Vec::new();
+        assert!(send_title_list_page_mcp(&mut raw, "12", &[], false, None));
+        let text = core::str::from_utf8(&raw).unwrap();
+        let (hdrs, body) = text.split_once("\r\n\r\n").unwrap();
+        let cl = hdrs.lines().find_map(parse_content_length_header).unwrap();
+        assert_eq!(cl, body.len());
+        assert!(body.contains(r#"\"titles\":[],\"count\":0,\"has_more\":false,\"next_offset\":null"#));
     }
 }
